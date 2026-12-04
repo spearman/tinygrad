@@ -31,6 +31,8 @@ mkShell {
     uv venv --allow-existing && source .venv/bin/activate
     uv pip install numpy
     # DEV=CPU:LVP
+    # NOTE: DEV=CPU:LVP must be set for `python -m tinygrad.device` to report PASS for
+    # LVP; this seems to be because it will select the incorrect lib otherwise
     uv pip install tinymesa
     # DEV=WEBGPU
     uv pip install dawn-python
