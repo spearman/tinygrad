@@ -3,15 +3,15 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, diskcache_get, diskcache_put, colored
+from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
-from tinygrad.helpers import MAX_KERNEL_BUFFERS
+from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
 from tinygrad.uop.ops import PatternMatcher, graph_rewrite, UOp, Ops, UPat, rewrite_group, KernelInfo, ProgramInfo, GroupOp, AxisType
 from tinygrad.uop.ops import UOpMetaClass, gate_kernel_sink, identity_element, _broadcast_shape, pm_resolve_params, pm_flatten_linear, StageOpts
 from tinygrad.uop.weak import pm_lower_weak, pm_commit_weak, pm_cast_const
 from tinygrad.uop.uir import render_uir
 from tinygrad.uop.spec import type_verify, spec_tensor, spec_program
-from tinygrad.renderer import Renderer, Estimates, TinyELF
+from tinygrad.renderer import Renderer, Estimates, TinyELF, with_storage
 from tinygrad.renderer.x86 import ISARenderer
 from tinygrad.dtype import dtypes, AddrSpace
 
@@ -27,11 +27,10 @@ from tinygrad.codegen.late.gater import pm_move_gates_from_index
 from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.indexing import _stack_select
-from tinygrad.codegen.late.linearizer import CFGContext, pm_split_ends, pm_add_control_flow, linearize
+from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
-from tinygrad.codegen.rangeify import get_kernel_graph
+from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
 from tinygrad.codegen.memory import memory_plan_rewrite
 
 def do_number_param(ctx:tuple[int, dict[str, int]], x:UOp): # after the params, one slot per name
@@ -150,7 +149,13 @@ devectorizer2 = pm_mops+PatternMatcher([
   # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
   (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="a"), UPat.var("i"))),
    lambda a,i: i.get_valid().where(_stack_select(i.get_idx(), list(a.src)), a.dtype.const(0)) if i.shape == () and a.ndim == 1 else None),
+  # a bool is x != 0 and bool storage can hold any byte, so a bool is accessed as uint8: a stored bool is cast to uint8, a loaded uint8 to bool
+  (UPat((Ops.LOAD, Ops.STORE), src=(UPat(dtype=dtypes.bool),), allow_any_len=True, name="x"), lambda x:
+   x.replace(src=(with_storage(x.src[0], dtypes.uint8), *[v.cast(dtypes.uint8) for v in x.src[1:2]], *x.src[2:])).cast(x.dtype)),
 ])
+# after devectorize2 no access goes through bool storage, so the bool storage left (a define or view, e.g. a CALL arg) is restated as uint8
+pm_bool_storage = PatternMatcher([(UPat(GroupOp.Defines|{Ops.BITCAST}, dtypes.bool, name="x"),
+                                   lambda x: with_storage(x, dtypes.uint8) if in_memory(x) else None)])
 
 def fix_group_for_reduce(x:UOp):
   threads = (AxisType.WARP, AxisType.LOCAL)
@@ -234,9 +239,15 @@ pm_add_local_buffers = PatternMatcher([
   (UPat(Ops.ALLOC, name="x"), lambda ctx,x: x.replace(op=Ops.BUFFER, arg=replace(x.arg, slot=next(ctx)))),
 ])+pm_mops
 
-# float ALUs need a float operand
-# make that cast explicit before the decomps, which expand SIN/LOG2/EXP2 into float polynomials and assert a float operand
-pm_cast_float_alu = PatternMatcher([
+def guard_zero_divisor(u:UOp, a:UOp, b:UOp) -> UOp|None:
+  if not b.vmin <= 0 <= b.vmax: return None
+  zero = b.eq(0)
+  return zero.where(a if u.op in (Ops.MOD, Ops.TRUNCMOD) else 0, u.replace(src=(a, zero.where(1, b))))
+
+pm_prepare_alu = PatternMatcher([
+  # target integer division by 0 is undefined and both WHERE arms execute, so divide by 1 there and select the defined result
+  (UPat((Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD), src=(UPat.var("a"), UPat.var("b")), name="u"), guard_zero_divisor),
+  # float ALUs need a float operand: the decomps expand SIN/LOG2/EXP2 into float polynomials and assert one
   (UPat((Ops.SIN, Ops.LOG2, Ops.EXP2, Ops.SQRT, Ops.RECIP), src=(UPat(name="x"),), name="u"),
    lambda u,x: u.replace(src=(x.cast(u.dtype),)) if x.dtype != u.dtype else None),
 ])
@@ -320,7 +331,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, name="devectorize2")
 
   # some coalescing misses without this
-  sink = graph_rewrite(sink, sym, name="early symbolic")
+  sink = graph_rewrite(sink, sym+pm_bool_storage, name="early symbolic")
 
   # do memory coalescing (late)
   sink = memory_coalescing(sink, ren)
@@ -341,7 +352,10 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # final symbolic before decomp
   sink = graph_rewrite(sink, symbolic, name="final symbolic")
 
-  sink = graph_rewrite(sink, pm_cast_float_alu, name="cast float alu operands")
+  # after the last full symbolic, whose fold_where_closure would strip the divisor guard, and before floordiv_to_idiv, whose
+  # correction term reads TRUNCMOD and must see the guarded divisor
+  # walk: a guarded divisor's bounds still span zero, it must not be guarded again
+  sink = graph_rewrite(sink, pm_prepare_alu, name="prepare alu operands", walk=True)
 
   # **** decomps ****
 
@@ -360,8 +374,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, pm_move_gates_from_index, name="move gates from index")
 
   # final rules for the renderer (without sym)
-  extra_matcher = ren.extra_matcher if ren.extra_matcher is not None else PatternMatcher([])
-  pm_final_rewrite = pm_commit_weak+pm_decomp+extra_matcher+pm_split_ends
+  pm_final_rewrite = pm_commit_weak+pm_decomp+ren.extra_matcher+pm_split_ends
   sink = graph_rewrite(sink, pm_final_rewrite, ctx=ren, name="final rewrite")
 
   # commit every const still bare so no renderer reads one
@@ -374,7 +387,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
 
   # this was the linearizer
-  sink = graph_rewrite(sink, pm_add_control_flow, ctx=CFGContext(sink), name="add control flow", bottom_up=True)
+  sink = add_control_flow(sink)
 
   # put the variables in slots
   num_params = max([x.arg.slot + 1 for x in sink.toposort() if x.op is Ops.PARAM and x.arg.slot != -1], default=0)
@@ -543,13 +556,6 @@ def _states(s: UOp) -> list[UOp]:
   assert s.op in GroupOp.Defines|{Ops.AFTER}, f"input to kernel must resolve to a buffer state, not {s.op}"
   return [s]
 
-def _split_after(after: UOp) -> tuple[tuple[UOp, ...], tuple[UOp, ...]]:
-  kernels, remaining = partition(after.src[1:], lambda s: s.op in {Ops.CALL, Ops.END})
-  deps, remaining = partition(remaining, lambda s: s.op is Ops.AFTER)
-  if invalid := [s for s in remaining if s.op is not Ops.STORE]:
-    raise AssertionError(f"AFTER source should be CALL, END, STORE, or AFTER, not {invalid[0].op}")
-  return tuple(kernels), tuple(deps)
-
 def create_schedule(sched_sink:UOp) -> UOp:
   with cpu_profile(TracingKey("toposort sched_sink")):
     # build dependency graph: kernels and buffer-state barriers
@@ -559,8 +565,9 @@ def create_schedule(sched_sink:UOp) -> UOp:
     reads: list[tuple[UOp, UOp, UOp]] = []  # (reader AFTER, reader kernel, buffer state read)
     for u in sched_sink.toposort(gate_kernel_sink):
       if u.op is not Ops.AFTER: continue
-      kernels, after_deps = _split_after(u)
-      read_states = {k:[st for s in (k.src[0].src[1:] if k.op is Ops.END else k.src[1:]) for st in _states(s)] for k in kernels}
+      kernels, after_deps = partition(u.src[1:], lambda s: s.op is Ops.CALL)
+      assert all(s.op is Ops.AFTER for s in after_deps), f"AFTER source should be CALL or AFTER, not {[s.op for s in after_deps]}"
+      read_states = {k:[st for s in k.src[1:] for st in _states(s)] for k in kernels}
       # the prior state is the first of its source and the same-buffer states its kernels read that is not superseded yet
       prior_states = [_unwrap_src(u.src[0]), *[st for k in kernels for st in read_states[k] if st.storage_base is u.storage_base]]
       prev_state = next((st for st in prior_states if st not in writes), prior_states[0])
@@ -575,7 +582,6 @@ def create_schedule(sched_sink:UOp) -> UOp:
         in_degree[u] += 1
       for k in kernels:
         in_degree.setdefault(k, 0)
-        if k.op is Ops.END: assert k.src[0].op is Ops.CALL, f"END src[0] should be KERNEL, not {k.src[0].op}"
         reads += [(u, k, st) for st in read_states[k]]
         # RAW deps: a kernel runs after the states it reads or joins
         for st in read_states[k] + [st for s in after_deps for st in _states(s)]:
@@ -597,11 +603,9 @@ def create_schedule(sched_sink:UOp) -> UOp:
     linearized: list[UOp] = []
     while len(queue):
       rk = queue.popleft()
-      if rk.op is not Ops.AFTER:
-        k = rk.src[0] if rk.op is Ops.END else rk
-        assert k.op is Ops.CALL, f"unexpected op in queue: {k.op}"
-        buf_uops = tuple(_unwrap_src(s).buf_uop for s in k.src[1:])
-        linearized.append(k.replace(src=(k.body, *buf_uops)))
+      if rk.op is Ops.CALL:
+        buf_uops = tuple(_unwrap_src(s).buf_uop for s in rk.src[1:])
+        linearized.append(rk.replace(src=(rk.body, *buf_uops)))
       for x in children.get(rk, []):
         in_degree[x] -= 1
         if in_degree[x] == 0: queue.append(x)
@@ -622,7 +626,7 @@ pm_resolve_linear_call = PatternMatcher([
 ])+pm_flatten_linear
 
 schedule_config = (SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, IMAGE, DEFAULT_FLOAT, DEFAULT_INT, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS,
-                   MAX_KERNEL_BUFFERS)
+                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE)
 # (body hash, schedule config) keys cache schedules; (what compiles, config) keys cache compiled LINEARs.
 schedule_cache: dict[bytes|tuple, UOp] = {}
 def lower_sink_to_linear(call:UOp) -> UOp|None:
@@ -632,13 +636,13 @@ def lower_sink_to_linear(call:UOp) -> UOp|None:
   cache_key = function.key + repr([x.value for x in schedule_config]).encode()
   # SCACHE >= 2 also persists the cache to disk
   sc_ret, disk_hit = schedule_cache.get(cache_key, None) if SCACHE else None, False
-  if sc_ret is None and SCACHE >= 2: disk_hit = (sc_ret:=diskcache_get("schedule_cache", {"key": cache_key})) is not None
+  if sc_ret is None and SCACHE >= 2 and not VIZ: disk_hit = (sc_ret:=srccache_get("linear_cache", {"key": cache_key})) is not None
   if sc_ret is None:
     if SPEC: type_verify(function, spec_tensor)
     # support recursive CALLs
     linear = create_schedule(get_kernel_graph(prepare_rangeify(function)))
     if SCACHE: schedule_cache[cache_key] = linear
-    if SCACHE >= 2: diskcache_put("schedule_cache", {"key": cache_key}, linear)
+    if SCACHE >= 2: srccache_put("linear_cache", {"key": cache_key}, linear)
   else:
     # schedule cache hit (memory or disk)
     linear = schedule_cache[cache_key] = sc_ret
@@ -661,32 +665,33 @@ def assert_all_same_devices(ast:UOp):
   devices = dedup([x.device for x in ast.toposort() if x.op is Ops.PARAM and x.device is not None])
   if len(devices) >= 2: raise RuntimeError(f"all buffers must be on the same device: {devices}")
 
-def copy_kernel_to_store(call:UOp, dst:UOp, src:UOp, n:UOp, r:UOp|None=None):
-  if dst.device == src.device and not dst.on_disk(): return None
-  return call.replace(src=(dst.store(src),) + call.src[1:])
+def copy_kernel_to_store(ctx:UOp, dst:UOp, src:UOp, i:UOp, j:UOp, r:UOp|None=None):
+  # dst[r+a] = src[r+b] for every r in range(n) is a bulk STORE from src[b:b+n] into dst[a:a+n], indexed in PARAM dtype
+  n, a, b = (1, i, j) if r is None else (r.src[0].arg, i-r, j-r)
+  if not all_int(offsets:=(a.ssimplify(), b.ssimplify())): return None
+  views = [ctx.src[1+p.arg.slot].bitcast(p.dtype).shrink(((o, o+n),)) for p,o in zip((dst, src), offsets)]
+  # a SHRINK is a view of part of an arg, which contiguous_view refuses on devices that do not support views
+  if any(v.op is Ops.SHRINK and v.contiguous_view() is None for v in views): return None
+  return ctx.replace(src=views[0].store_call(views[1]).src)
 
 def simplify_copy_kernel(call:UOp, ast:UOp, dst:UOp, src:UOp):
   # NOTE: this is a codegen for SDMA devices
   if dst.is_virtual or src.is_virtual or (dst.device == src.device and not dst.on_disk()): return None
   sink = graph_rewrite(ast, sym+pm_mops+pm_flatten_range+pm_simplify_ranges, init_ctx=dict, name="simplify ranges in copy")
-  # the simplified body is kept only if it is a copy, any other kernel goes to codegen unchanged
-  return pm_copy_kernel.rewrite(call.replace(src=(sink,) + call.src[1:]))
+  # a kernel whose simplified body is not a copy goes to codegen unchanged
+  return pm_copy_kernel.rewrite(sink, ctx=call)
 
-def copy_pat(n:UPat, i:UPat) -> UPat:
-  # dst[i] = src[i] for two n-element buffers
-  return UPat(Ops.PARAM, src=(n,), name="dst").index(i).store(UPat(Ops.PARAM, src=(n,), name="src").index(i))
-
-# a bulk STORE copies whole buffers, so lower only kernels that copy every i in range(n). a size 1 copy has its range folded to 0
+copy_body = UPat(Ops.PARAM, name="dst").index(UPat.var("i")).store(UPat(Ops.PARAM, name="src").index(UPat.var("j")))
 pm_copy_kernel = PatternMatcher([
-  (UPat(Ops.CALL, src=(copy_pat(UPat.cvar("n", arg=1), UPat.cvar(arg=0)).sink(),), name="call", allow_any_len=True), copy_kernel_to_store),
-  (UPat(Ops.CALL, src=(copy_pat(UPat.var("n"), UPat(Ops.RANGE, src=(UPat.var("n"),), name="r")).end(UPat(Ops.RANGE, name="r")).sink(),),
-        name="call", allow_any_len=True), copy_kernel_to_store),
+  # a size 1 copy has its range folded to a constant index
+  (copy_body.sink(), copy_kernel_to_store),
+  # a bulk STORE copies the max_numel of its views (a jit replays a symbolic size at its max), so only a range of constant size is a copy
+  (copy_body.end(UPat(Ops.RANGE, src=(UPat.cvar(),), name="r")).sink(), copy_kernel_to_store),
 ])
 
 pm_copy_from_store = PatternMatcher([
   # simplify copy kernels
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="ast"), UPat.var("dst"), UPat.var("src")), name="call"), simplify_copy_kernel),
-])+pm_copy_kernel+PatternMatcher([
   # if it wasn't copy, it currently can't be cross device
   (UPat(Ops.CALL, src=(UPat(Ops.SINK, name="ast"),), allow_any_len=True), assert_all_same_devices),
 ])

@@ -2,7 +2,7 @@ from typing import Literal, Callable
 import math
 from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
-from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, range_str, axis_letters, promo_dtype
+from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
 from tinygrad.helpers import strip_parens, getenv, prod, dedup, Target, IMAGE, FLOAT16, is_image_shape
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate, to_storage_scalar
 
@@ -43,7 +43,7 @@ base_rewrite = PatternMatcher([
   (UPat(Ops.REFPARAM, name="x"), lambda ctx,x: f"(({ctx.param_type(x)})({ctx[x.src[1]]}))"),
 
   # GPU stuff
-  (UPat(Ops.BARRIER), lambda ctx: ctx.barrier),
+  (UPat(Ops.BARRIER, name="x"), lambda ctx,x: ctx.barrier[x.arg]),
   (UPat(Ops.SPECIAL, name="x"), lambda ctx,x: f"{ctx.code_for_workitem[x.arg[0]](x.arg[-1])}; /* {(x.src[0]).render()} */"),
 
   # SHRINK/INDEX
@@ -65,6 +65,9 @@ base_rewrite = PatternMatcher([
     *([strip_parens(ctx[v]) if v.op == x.op and x.op in {Ops.ADD, Ops.MUL, Ops.XOR, Ops.OR, Ops.AND} and (i == 0 or x.dtype not in dtypes.sints)
        else ctx[v] for i,v in enumerate(x.src)]), x.dtype)),
 
+  (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, arg=NativeInfo(None)), UPat.var("fn")), allow_any_len=True, name="x"), lambda ctx,x,fn:
+   f"(({ctx.abi}{ctx.render_dtype(x.dtype)}(*)({', '.join(map(ctx.render_type, x.src[2:]))}))({ctx[fn]}))"
+   f"({', '.join(f'({ctx.render_type(y)})({ctx[y]})' for y in x.src[2:])})" + (";" if x.dtype is dtypes.void else "")),
   # call native code or an external function by symbol: the NATIVE body names the callee, the srcs are the args and set the types
   (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
    f.arg.code.format(*[ctx[y] for y in x.src[1:]]) if f.arg.fmt else
@@ -132,7 +135,7 @@ class CStyleLanguage(Renderer):
   smem_prefix_for_cast: bool = True
   var_prefix: str = "const "
   var_suffix: str = ""
-  barrier: str = ""
+  barrier: dict[str|None, str] = {None: "", "system": "__atomic_thread_fence(__ATOMIC_SEQ_CST);"}
   code_for_workitem: dict[Literal["g", "l"], Callable] = {}
   extra_args: list[str] = []
   float4: str|None = None
@@ -273,7 +276,7 @@ class CStyleLanguage(Renderer):
   def param_type(self, p:UOp): return "volatile "*p.arg.volatile + self._render_dtype(p.dtype, 1, p.addrspace, True, p.addrspace != AddrSpace.ALU)
   def render(self, uops:list[UOp]) -> str:
     bodies = dedup(u.body for u in UOp.sink(*uops).toposort(enter_calls=bool(self.inline_prefix)) if u.op is Ops.CALL
-                   and not (u.body.op is Ops.NATIVE and u.body.arg.fmt))
+                   and not (u.body.op is Ops.NATIVE and (u.body.arg.fmt or u.body.arg.code is None)))
     inlines = {b:self._render(list(b.src)) for b in bodies if b.op is Ops.LINEAR}
     prefix = [f"extern void {b.arg.code}();" if b.op is Ops.NATIVE else
               f"extern void {b.src[0].arg.function_name}({', '.join(self.param_type(p) for p in b.arg.params)});" if b.op is Ops.PROGRAM else
@@ -292,7 +295,7 @@ class ClangRenderer(CStyleLanguage):
   nan = '__builtin_nanf("")'
 
   # language options
-  barrier = "__atomic_thread_fence(__ATOMIC_SEQ_CST);"
+  barrier = {**CStyleLanguage.barrier, None: "__atomic_thread_fence(__ATOMIC_SEQ_CST);"}
   buffer_suffix = " restrict"
   type_map = {**CStyleLanguage.type_map, dtypes.bool:"_Bool", dtypes.f16:"__fp16"}
   code_for_op = {**({k:v for k,v in CStyleLanguage.code_for_op.items() if k not in [Ops.EXP2, Ops.SIN, Ops.LOG2, Ops.RECIP]}),
@@ -334,7 +337,7 @@ class TCCRenderer(ClangRenderer):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import TCCCompiler
     self.compiler = TCCCompiler(arch:=target.arch.split(","), "compile_tcc_obj")
-    self.barrier = f'__asm__ volatile("{dict(x86_64="mfence", arm64="dmb ish")[arch[0]]}":::"memory");'
+    self.barrier = {**self.barrier, None: f'__asm__ volatile("{dict(x86_64="mfence", arm64="dmb ish")[arch[0]]}":::"memory");'}
 
 class OpenCLRenderer(CStyleLanguage):
   # language options
@@ -342,7 +345,7 @@ class OpenCLRenderer(CStyleLanguage):
   buffer_prefix = "__global "
   smem_align = "__attribute__ ((aligned (16))) "
   smem_prefix = "__local "
-  barrier = "barrier(CLK_LOCAL_MEM_FENCE);"
+  barrier = {**CStyleLanguage.barrier, None: "barrier(CLK_LOCAL_MEM_FENCE);"}
   float4 = "(float4)"
   code_for_workitem = {"g": lambda x: f"get_group_id({x})", "l": lambda x: f"get_local_id({x})"}
   type_map = {**CStyleLanguage.type_map, dtypes.i8: "char", dtypes.u8: "uchar", dtypes.u32: "uint", dtypes.u16: "ushort",
@@ -380,7 +383,7 @@ class MetalRenderer(CStyleLanguage):
   kernel_typedef = "kernel void"
   buffer_prefix = "device "
   smem_prefix = "threadgroup __attribute__((aligned(16))) "
-  barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
+  barrier = {**CStyleLanguage.barrier, None: "threadgroup_barrier(mem_flags::mem_threadgroup);"}
   float4 = "float4"
   code_for_workitem = {"g": lambda x: f"gid.{chr(120+int(x))}", "l": lambda x: f"lid.{chr(120+int(x))}"}
   packed_args = True
@@ -438,7 +441,7 @@ class CUDARenderer(CStyleLanguage):
   kernel_typedef = "extern \"C\" __global__ void __launch_bounds__({launch_bounds})"
   smem_prefix = "__shared__ __align__(16) "
   smem_prefix_for_cast = False
-  barrier = "__syncthreads();"
+  barrier = {None: "__syncthreads();", "system": "__threadfence_system();"}
   float4 = "make_float4"
   gep_arr_threshold = 8
   code_for_workitem = {"g": lambda x: f"blockIdx.{chr(120+int(x))}", "l": lambda x: f"threadIdx.{chr(120+int(x))}"}
@@ -548,8 +551,8 @@ class HIPRenderer(CStyleLanguage):
                  Ops.LOG2: _ocml("log2"), Ops.EXP2: _ocml("exp2"), Ops.SQRT: _ocml("sqrt")}
   smem_prefix = "__attribute__((shared, aligned(16)))"
   smem_prefix_for_cast: bool = False
-  barrier = '__builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");' + '__builtin_amdgcn_s_barrier();' + \
-            '__builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");'
+  barrier = {None: '__builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");' + '__builtin_amdgcn_s_barrier();' + \
+                   '__builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");', "system": '__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "");'}
   float4 = "make_float4"
   type_map = {**CStyleLanguage.type_map, **{d: ("hip_fp8", "hip_bf8")[fp8_index(d)] for d in dtypes.fp8s}}
   extra_matcher = pm_narrow_uint + create_non_native_float_pats((dtypes.bfloat16, *dtypes.fp8s))
